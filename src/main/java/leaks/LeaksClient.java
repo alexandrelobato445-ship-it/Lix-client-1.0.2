@@ -7,6 +7,14 @@ import net.minecraft.client.gui.*;
 import net.minecraft.client.network.NetworkPlayerInfo;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.RenderGlobal;
+import net.minecraft.client.renderer.ItemRenderer;
+import net.minecraft.client.renderer.EntityRenderer;
+import net.minecraft.client.renderer.OpenGlHelper;
+import net.minecraft.client.renderer.RenderHelper;
+import net.minecraft.client.renderer.block.model.ItemCameraTransforms;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.item.EnumAction;
+import net.minecraft.item.ItemStack;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.command.*;
@@ -27,11 +35,14 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.opengl.GL11;
 
-@Mod(modid = "leaksclient", name = "Leaks Client", version = "1.0.2", clientSideOnly = true)
+@Mod(modid = "leaksclient", name = "Leaks Client", version = "1.0.3", clientSideOnly = true)
 public class LeaksClient {
     static final Minecraft mc = Minecraft.getMinecraft();
     static final String[] MODS = {"FPS", "CPS", "Ping", "ToggleSprint", "Freelook", "TNT Timer",
-            "NoHurtCam", "FullBright", "Sem fundo no chat"};
+            "NoHurtCam", "FullBright", "Sem fundo chat",
+            "Anim. 1.7", "Zoom", "Coords", "Keystrokes"};
+    static final int[] HUD = {0, 1, 2, 3, 11, 12};
+    static final String[] BG = {"FPS", "CPS", "Ping", "Sprint"};
     static final String[] TIMES = {"Servidor", "Dia", "Entardecer", "Noite"};
     static final String[] COLORS = {"Preto", "Branco", "Vermelho", "Verde", "Azul", "Amarelo", "Roxo", "Ciano"};
     static final int[] RGB = {0x000000, 0xFFFFFF, 0xFF3333, 0x33FF55, 0x3377FF, 0xFFDD33, 0xAA44FF, 0x33FFFF};
@@ -39,10 +50,11 @@ public class LeaksClient {
     static File file;
 
     final KeyBinding menuKey = new KeyBinding("Menu", Keyboard.KEY_RSHIFT, "Leaks Client");
+    final KeyBinding zoomKey = new KeyBinding("Zoom", Keyboard.KEY_C, "Leaks Client");
     final KeyBinding lookKey = new KeyBinding("Freelook", Keyboard.KEY_R, "Leaks Client");
     final List<Long> left = new ArrayList<Long>(), right = new ArrayList<Long>();
-    boolean looking, openMenu, sprinting, bright;
-    float camYaw, camPitch, yaw, pitch, prevYaw, prevPitch, oldGamma;
+    boolean zoomed, looking, openMenu, sprinting, bright;
+    float oldFov, camYaw, camPitch, yaw, pitch, prevYaw, prevPitch, oldGamma;
     int oldView;
 
     static int num(String k, int def) {
@@ -62,6 +74,8 @@ public class LeaksClient {
         catch (IOException ex) { ex.printStackTrace(); }
         ClientRegistry.registerKeyBinding(menuKey);
         ClientRegistry.registerKeyBinding(lookKey);
+        ClientRegistry.registerKeyBinding(zoomKey);
+        ReflectionHelper.setPrivateValue(EntityRenderer.class, mc.entityRenderer, new OldAnimation(), "field_78516_c", "itemRenderer");
         MinecraftForge.EVENT_BUS.register(this);
         ClientCommandHandler.instance.registerCommand(new CommandBase() {
             public String getCommandName() { return "leaks"; }
@@ -74,6 +88,13 @@ public class LeaksClient {
     @SubscribeEvent
     public void tick(TickEvent.ClientTickEvent e) {
         if (e.phase != TickEvent.Phase.END) return;
+        EntityPlayerSP me = mc.thePlayer;
+        // golpe visual enquanto defende (nenhum pacote e enviado)
+        if (on(9) && me != null && me.isUsingItem() && mc.gameSettings.keyBindAttack.isKeyDown()
+                && (!me.isSwingInProgress || me.swingProgressInt >= 3)) {
+            me.isSwingInProgress = true;
+            me.swingProgressInt = -1;
+        }
         if (openMenu || menuKey.isPressed()) { openMenu = false; mc.displayGuiScreen(new Menu()); }
         int sprint = mc.gameSettings.keyBindSprint.getKeyCode();
         if (on(3)) { KeyBinding.setKeyBindState(sprint, true); sprinting = true; }
@@ -86,6 +107,12 @@ public class LeaksClient {
 
     @SubscribeEvent
     public void frame(TickEvent.RenderTickEvent e) {
+        boolean zoom = on(10) && mc.currentScreen == null && zoomKey.isKeyDown();
+        if (zoom != zoomed) {
+            if (zoom) { oldFov = mc.gameSettings.fovSetting; mc.gameSettings.fovSetting = oldFov / 4F; }
+            else mc.gameSettings.fovSetting = oldFov;
+            zoomed = zoom;
+        }
         if (mc.thePlayer == null || mc.theWorld == null) { looking = false; return; }
         if (e.phase == TickEvent.Phase.START) {
             int t = num("time", 0);
@@ -130,15 +157,36 @@ public class LeaksClient {
             NetworkPlayerInfo p = mc.getNetHandler().getPlayerInfo(mc.thePlayer.getUniqueID());
             return "Ping: " + (p == null ? 0 : p.getResponseTime()) + " ms";
         }
-        return "Sprint: ligado";
+        if (i == 3) return "Sprint: ligado";
+        return "XYZ: " + (int) Math.floor(mc.thePlayer.posX) + " " + (int) Math.floor(mc.thePlayer.posY)
+                + " " + (int) Math.floor(mc.thePlayer.posZ);
+    }
+
+    static int hx(int i) { return num("x" + i, 4); }
+    static int hy(int i) { return num("y" + i, 4 + i * 14); }
+
+    void key(String name, boolean down, int x, int y, int w) {
+        Gui.drawRect(x, y, x + w, y + 17, down ? 0xA0FFFFFF : 0x80000000);
+        mc.fontRendererObj.drawString(name, x + (w - mc.fontRendererObj.getStringWidth(name)) / 2, y + 5,
+                down ? 0x000000 : 0xFFFFFF);
     }
 
     void drawHud() {
-        for (int i = 0; i < 4; i++) {
-            if (!on(i)) continue;
-            int x = num("x" + i, 4), y = num("y" + i, 4 + i * 14);
+        for (int i = 0; i < HUD.length; i++) {
+            if (!on(HUD[i])) continue;
+            int x = hx(i), y = hy(i);
+            if (i == 5) {
+                key("W", mc.gameSettings.keyBindForward.isKeyDown(), x + 18, y, 17);
+                key("A", mc.gameSettings.keyBindLeft.isKeyDown(), x, y + 18, 17);
+                key("S", mc.gameSettings.keyBindBack.isKeyDown(), x + 18, y + 18, 17);
+                key("D", mc.gameSettings.keyBindRight.isKeyDown(), x + 36, y + 18, 17);
+                key("LMB", mc.gameSettings.keyBindAttack.isKeyDown(), x, y + 36, 26);
+                key("RMB", mc.gameSettings.keyBindUseItem.isKeyDown(), x + 27, y + 36, 26);
+                continue;
+            }
             String s = text(i);
-            Gui.drawRect(x - 2, y - 2, x + mc.fontRendererObj.getStringWidth(s) + 2, y + 10, 0x80000000);
+            if (num("bg" + i, 1) == 1)
+                Gui.drawRect(x - 2, y - 2, x + mc.fontRendererObj.getStringWidth(s) + 2, y + 10, 0x80000000);
             mc.fontRendererObj.drawStringWithShadow(s, x, y, -1);
         }
     }
@@ -270,30 +318,32 @@ public class LeaksClient {
     class Menu extends GuiScreen {
         public void initGui() {
             buttonList.clear();
-            for (int i = 0; i < 15; i++) {
+            for (int i = 0; i < 23; i++) {
                 String label;
-                if (i < 9) label = MODS[i] + ": " + (on(i) ? "§aON" : "§cOFF");
-                else if (i == 9) label = "Hora: " + TIMES[num("time", 0)];
-                else if (i == 10) label = "Bloco: " + COLORS[num("color", 0)];
-                else if (i == 11) label = "Score - (" + num("score", 100) + "%)";
-                else if (i == 12) label = "Score + (" + num("score", 100) + "%)";
-                else label = i == 13 ? "Editar HUD" : "Fechar";
-                buttonList.add(new GuiButton(i, width / 2 - 154 + i % 2 * 158, 28 + i / 2 * 22, 150, 20, label));
+                if (i < 13) label = MODS[i] + ": " + (on(i) ? "§aON" : "§cOFF");
+                else if (i < 17) label = "Fundo " + BG[i - 13] + ": " + (num("bg" + (i - 13), 1) == 1 ? "§aON" : "§cOFF");
+                else if (i == 17) label = "Hora: " + TIMES[num("time", 0)];
+                else if (i == 18) label = "Bloco: " + COLORS[num("color", 0)];
+                else if (i == 19) label = "Score - " + num("score", 100) + "%";
+                else if (i == 20) label = "Score + " + num("score", 100) + "%";
+                else label = i == 21 ? "Editar HUD" : "Fechar";
+                buttonList.add(new GuiButton(i, width / 2 - 158 + i % 3 * 106, 24 + i / 3 * 22, 104, 20, label));
             }
         }
         protected void actionPerformed(GuiButton b) {
             int i = b.id;
-            if (i < 9) set("mod" + i, on(i) ? 0 : 1);
-            else if (i == 9) set("time", (num("time", 0) + 1) % TIMES.length);
-            else if (i == 10) set("color", (num("color", 0) + 1) % COLORS.length);
-            else if (i < 13) set("score", Math.max(50, Math.min(200, num("score", 100) + (i == 11 ? -10 : 10))));
-            else { mc.displayGuiScreen(i == 13 ? new Editor() : null); save(); return; }
+            if (i < 13) set("mod" + i, on(i) ? 0 : 1);
+            else if (i < 17) set("bg" + (i - 13), 1 - num("bg" + (i - 13), 1));
+            else if (i == 17) set("time", (num("time", 0) + 1) % TIMES.length);
+            else if (i == 18) set("color", (num("color", 0) + 1) % COLORS.length);
+            else if (i < 21) set("score", Math.max(50, Math.min(200, num("score", 100) + (i == 19 ? -10 : 10))));
+            else { mc.displayGuiScreen(i == 21 ? new Editor() : null); save(); return; }
             save();
             initGui();
         }
         public void drawScreen(int mx, int my, float pt) {
             drawDefaultBackground();
-            drawCenteredString(fontRendererObj, "§lLEAKS CLIENT §b1.0.2", width / 2, 10, -1);
+            drawCenteredString(fontRendererObj, "§lLEAKS CLIENT §b1.0.3", width / 2, 10, -1);
             super.drawScreen(mx, my, pt);
         }
         public boolean doesGuiPauseGame() { return false; }
@@ -306,10 +356,10 @@ public class LeaksClient {
             drawHud();
         }
         protected void mouseClicked(int mx, int my, int button) {
-            for (int i = 0; i < 4; i++) {
-                int x = num("x" + i, 4), y = num("y" + i, 4 + i * 14);
-                if (on(i) && mx >= x - 2 && mx <= x + fontRendererObj.getStringWidth(text(i)) + 2
-                        && my >= y - 2 && my <= y + 10) { held = i; dx = mx - x; dy = my - y; }
+            for (int i = 0; i < HUD.length; i++) {
+                int x = hx(i), y = hy(i);
+                int w = i == 5 ? 53 : fontRendererObj.getStringWidth(text(i)), h = i == 5 ? 53 : 8;
+                if (on(HUD[i]) && mx >= x - 2 && mx <= x + w + 2 && my >= y - 2 && my <= y + h + 2) { held = i; dx = mx - x; dy = my - y; }
             }
         }
         protected void mouseClickMove(int mx, int my, int button, long time) {
@@ -320,5 +370,51 @@ public class LeaksClient {
         protected void mouseReleased(int mx, int my, int button) { held = -1; }
         public void onGuiClosed() { save(); }
         public boolean doesGuiPauseGame() { return false; }
+    }
+
+    // Animacao 1.7: a espada balanca enquanto defende
+    class OldAnimation extends ItemRenderer {
+        OldAnimation() { super(mc); }
+        @Override
+        public void renderItemInFirstPerson(float pt) {
+            EntityPlayerSP p = mc.thePlayer;
+            ItemStack item = p.getHeldItem();
+            if (!on(9) || item == null || !p.isUsingItem() || item.getItemUseAction() != EnumAction.BLOCK) {
+                super.renderItemInFirstPerson(pt);
+                return;
+            }
+            float camX = p.prevRotationPitch + (p.rotationPitch - p.prevRotationPitch) * pt;
+            float camY = p.prevRotationYaw + (p.rotationYaw - p.prevRotationYaw) * pt;
+            GlStateManager.pushMatrix();
+            GlStateManager.rotate(camX, 1, 0, 0);
+            GlStateManager.rotate(camY, 0, 1, 0);
+            RenderHelper.enableStandardItemLighting();
+            GlStateManager.popMatrix();
+            int light = mc.theWorld.getCombinedLight(new BlockPos(p.posX, p.posY + p.getEyeHeight(), p.posZ), 0);
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, light & 65535, light >> 16);
+            float armX = p.prevRenderArmPitch + (p.renderArmPitch - p.prevRenderArmPitch) * pt;
+            float armY = p.prevRenderArmYaw + (p.renderArmYaw - p.prevRenderArmYaw) * pt;
+            GlStateManager.rotate((p.rotationPitch - armX) * 0.1F, 1, 0, 0);
+            GlStateManager.rotate((p.rotationYaw - armY) * 0.1F, 0, 1, 0);
+            GlStateManager.color(1, 1, 1, 1);
+            GlStateManager.enableRescaleNormal();
+            GlStateManager.pushMatrix();
+            float swing = p.getSwingProgress(pt);
+            float a = MathHelper.sin(swing * swing * 3.14159F), b = MathHelper.sin(MathHelper.sqrt_float(swing) * 3.14159F);
+            GlStateManager.translate(0.56F, -0.52F, -0.72F);
+            GlStateManager.rotate(45, 0, 1, 0);
+            GlStateManager.rotate(a * -20, 0, 1, 0);
+            GlStateManager.rotate(b * -20, 0, 0, 1);
+            GlStateManager.rotate(b * -80, 1, 0, 0);
+            GlStateManager.scale(0.4F, 0.4F, 0.4F);
+            GlStateManager.translate(-0.5F, 0.2F, 0);
+            GlStateManager.rotate(30, 0, 1, 0);
+            GlStateManager.rotate(-80, 1, 0, 0);
+            GlStateManager.rotate(60, 0, 1, 0);
+            renderItem(p, item, ItemCameraTransforms.TransformType.FIRST_PERSON);
+            GlStateManager.popMatrix();
+            GlStateManager.disableRescaleNormal();
+            RenderHelper.disableStandardItemLighting();
+        }
     }
 }
